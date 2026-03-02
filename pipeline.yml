@@ -1,0 +1,154 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/hello-world-app
+
+jobs:
+
+  # ─────────────────────────────────────────────
+  # JOB 1 — Run Tests
+  # ─────────────────────────────────────────────
+  test:
+    name: ✅ Run Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        run: pytest tests/ -v
+
+
+  # ─────────────────────────────────────────────
+  # JOB 2 — Build & Push Docker Image
+  # ─────────────────────────────────────────────
+  build:
+    name: 🐳 Build & Push Image
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=,format=short
+            type=raw,value=latest
+
+      - uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+
+
+  # ─────────────────────────────────────────────
+  # JOB 3 — Deploy to EC2
+  # ─────────────────────────────────────────────
+  deploy:
+    name: 🚀 Deploy to EC2
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            docker pull ${{ env.IMAGE_NAME }}:latest
+
+            docker stop hello-world-app || true
+            docker rm   hello-world-app || true
+
+            docker run -d \
+              --name hello-world-app \
+              --restart unless-stopped \
+              -p 80:5000 \
+              ${{ env.IMAGE_NAME }}:latest
+
+            # ── Health check with retry ───────────────────
+            sleep 5
+            RETRIES=6
+            COUNT=0
+            STATUS=0
+
+            while [ $COUNT -lt $RETRIES ]; do
+              STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost/health)
+              [ "$STATUS" = "200" ] && echo "Health check passed." && break
+              COUNT=$((COUNT+1))
+              echo "Attempt $COUNT failed (HTTP $STATUS). Retrying..."
+              sleep 5
+            done
+
+            # ── Rollback if unhealthy ─────────────────────
+            if [ "$STATUS" != "200" ]; then
+              echo "Health check failed. Rolling back..."
+              docker stop hello-world-app && docker rm hello-world-app
+
+              PREV_TAG=$(docker images ${{ env.IMAGE_NAME }} --format "{{.Tag}}" | grep -v latest | sed -n '2p')
+
+              if [ -z "$PREV_TAG" ]; then
+                echo "No previous image found. Manual intervention required."
+                exit 1
+              fi
+
+              docker run -d \
+                --name hello-world-app \
+                --restart unless-stopped \
+                -p 80:5000 \
+                ${{ env.IMAGE_NAME }}:$PREV_TAG
+
+              echo "Rolled back to $PREV_TAG."
+              exit 1
+            fi
+
+            echo "Deployment successful!"
+
+
+  # ─────────────────────────────────────────────
+  # JOB 4 — Slack Notification
+  # ─────────────────────────────────────────────
+  notify:
+    name: 📣 Notify Slack
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: always()
+    steps:
+      - uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "*${{ needs.deploy.result == 'success' && '✅ Deployment Succeeded' || '❌ Deployment Failed' }}*",
+              "attachments": [{
+                "color": "${{ needs.deploy.result == 'success' && 'good' || 'danger' }}",
+                "fields": [
+                  { "title": "Repo",         "value": "${{ github.repository }}", "short": true },
+                  { "title": "Branch",       "value": "${{ github.ref_name }}",   "short": true },
+                  { "title": "Triggered by", "value": "${{ github.actor }}",      "short": true },
+                  { "title": "Commit",       "value": "${{ github.sha }}",        "short": true }
+                ]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
